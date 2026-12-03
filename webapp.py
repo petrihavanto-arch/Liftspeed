@@ -10,14 +10,14 @@ accumulated sets to a timestamped CSV file in ``log/``, named after the
 chosen exercise, plus a ``_long`` CSV with every raw sensor reading and its
 time; then it clears them. On Ctrl-C, accumulated data is saved as ``Unnamed``.
 
-The sampler itself is the same background process used by ``main.py``. The
+The sampler itself is the background process provided by ``sampler.py``. The
 server keeps one sampler at a time in memory; it is not a multi-client or
 production deployment. By default it binds to all interfaces (``0.0.0.0``),
 so the page can be opened from other machines on the network; pass
 ``--host 127.0.0.1`` to restrict it to the local machine.
 
-Third-party package: Flask. The sensor dependency is the same as in
-``main.py`` (VL53L1X on a Raspberry Pi); use ``--platform pc`` for the dummy
+Third-party package: Flask. The sensor dependency is the VL53L1X on a
+Raspberry Pi (see ``sensors/``); use ``--platform pc`` for the dummy
 sensor when testing without hardware.
 """
 
@@ -34,7 +34,7 @@ from pathlib import Path
 
 from flask import Flask, jsonify, render_template, request
 
-import main
+import analysis
 import sampler
 
 WEBAPP_LOG_PATH = Path(__file__).resolve().with_suffix(".log")
@@ -306,10 +306,10 @@ class SamplerManager:
         if self._started_at is not None:
             self._elapsed_s = time.monotonic() - self._started_at
 
-        reps = main.analyze_reps(
+        reps = analysis.analyze_reps(
             self._samples,
-            smooth_window=main.DEFAULT_SMOOTH_WINDOW,
-            turn_threshold_m=main.DEFAULT_TURN_THRESHOLD_MM / 1000.0,
+            smooth_window=analysis.DEFAULT_SMOOTH_WINDOW,
+            turn_threshold_m=analysis.DEFAULT_TURN_THRESHOLD_MM / 1000.0,
             min_rep_m=self._min_rep_m,
             min_rep_duration_s=self._min_rep_duration_s,
         )

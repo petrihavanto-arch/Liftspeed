@@ -1,9 +1,8 @@
-"""Background sampling process shared by the CLI and the web app.
+"""Background sampling process used by the web app.
 
 ``sample_worker`` is the entry point of the separate process that reads the
-distance sensor and streams samples through a queue. ``main.py`` and
-``webapp.py`` both start it and use ``drain_queue`` to move the queued samples
-into their own collection.
+distance sensor and streams samples through a queue. ``webapp.py`` starts it
+and uses ``drain_queue`` to move the queued samples into its own collection.
 
 Third-party package: the sensor dependency is imported lazily by the concrete
 sensor module; on a PC use ``platform="pc"`` for the dummy sensor.

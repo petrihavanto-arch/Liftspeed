@@ -9,3 +9,4 @@ log.txt
 *.pyc
 *.loc
 log/*
+*.png
