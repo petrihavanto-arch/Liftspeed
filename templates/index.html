@@ -76,6 +76,23 @@
       margin: 0;
       accent-color: var(--accent);
     }
+    .load {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-basis: 100%;
+    }
+    .load label { color: var(--muted); font-weight: 600; }
+    .load input {
+      width: 120px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      background: var(--panel);
+      color: var(--text);
+      font: inherit;
+      font-variant-numeric: tabular-nums;
+    }
     #toggle {
       min-width: 130px;
       padding: 12px 24px;
@@ -157,6 +174,7 @@
       font-weight: 600;
       z-index: 1;
     }
+    th.multiline { white-space: pre-line; }
     tbody tr:last-child td { border-bottom: 0; }
     tbody tr:hover { background: color-mix(in srgb, var(--accent) 8%, transparent); }
     .empty { padding: 16px; color: var(--muted); }
@@ -167,7 +185,7 @@
 <body>
 <main>
   <h1>Liftspeed</h1>
-  <p class="subtitle">Choose an exercise, then start sampling, lift the sensor target, and stop. Each Start/Stop run is a set; New Block saves the sets to CSV.</p>
+  <p class="subtitle">Choose an exercise and enter the load, then start sampling, lift the sensor target, and stop. Each Start/Stop run is a set; New Block saves the sets to CSV.</p>
 
   <div class="controls">
     <fieldset class="exercise">
@@ -179,6 +197,10 @@
       </label>
       {% endfor %}
     </fieldset>
+    <div class="load">
+      <label for="load">Load (kg)</label>
+      <input id="load" type="number" min="0" step="any" inputmode="decimal" placeholder="e.g. 100">
+    </div>
     <button id="toggle" type="button">Start</button>
     <button id="new-block" type="button" title="Choose an exercise, then save the collected sets to ./log and start a new block" disabled>New Block</button>
     <div id="status">Ready.</div>
@@ -231,6 +253,7 @@
 
   const button = document.getElementById("toggle");
   const newBlockButton = document.getElementById("new-block");
+  const loadInput = document.getElementById("load");
   const statusEl = document.getElementById("status");
   const errorEl = document.getElementById("error");
   const resultsEl = document.getElementById("results");
@@ -303,6 +326,9 @@
     for (const column of columns) {
       const th = document.createElement("th");
       th.textContent = column.label;
+      if (column.multiline) {
+        th.classList.add("multiline");
+      }
       headRow.appendChild(th);
     }
     thead.appendChild(headRow);
@@ -328,23 +354,27 @@
     }
 
     const columns = [{ key: "rep", label: "rep", digits: 0, plain: true }];
-    completed.forEach((_, index) => {
+    completed.forEach((set, index) => {
+      const load = set.load_kg;
       columns.push({
         key: "set" + index,
-        label: "Set " + (index + 1),
+        label:
+          "Set " + (index + 1) + "\n" +
+          (load === null || load === undefined ? "\u2013" : load + " kg"),
         digits: 3,
+        multiline: true,
       });
     });
 
     const rowCount = completed.reduce(
-      (maximum, upSpeeds) => Math.max(maximum, upSpeeds.length),
+      (maximum, set) => Math.max(maximum, set.up_speeds.length),
       0
     );
     const rows = [];
     for (let row = 0; row < rowCount; row++) {
       const entry = { rep: row + 1 };
-      completed.forEach((upSpeeds, index) => {
-        entry["set" + index] = upSpeeds[row];
+      completed.forEach((set, index) => {
+        entry["set" + index] = set.up_speeds[row];
       });
       rows.push(entry);
     }
@@ -353,7 +383,7 @@
     document.getElementById("sets-empty").hidden = rowCount > 0;
 
     const totalReps = completed.reduce(
-      (total, upSpeeds) => total + upSpeeds.length,
+      (total, set) => total + set.up_speeds.length,
       0
     );
     document.getElementById("sets-summary").textContent =
@@ -457,16 +487,24 @@
     return data;
   }
 
+  function stopRequest() {
+    return request("/api/stop", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ load: loadInput.value }),
+    });
+  }
+
   async function poll() {
     if (!running) return;
     try {
       const status = await request("/api/status");
       updateStatus(status);
       if (!status.running) {
-        setRunning(false);
         // The worker stopped by itself (for example a sensor failure); the
-        // stop endpoint finalises the run and returns the collected data.
-        const result = await request("/api/stop", { method: "POST" });
+        // stop endpoint finalises the run and latches the entered load.
+        const result = await stopRequest();
+        setRunning(false);
         renderResult(result);
         return;
       }
@@ -493,7 +531,7 @@
         }
       } else {
         clearTimeout(pollTimer);
-        const result = await request("/api/stop", { method: "POST" });
+        const result = await stopRequest();
         setRunning(false);
         const status = await request("/api/status");
         updateStatus(status);
@@ -501,6 +539,9 @@
       }
     } catch (err) {
       showError(err.message);
+      if (running) {
+        pollTimer = setTimeout(poll, 500);
+      }
     } finally {
       busy = false;
       button.disabled = false;
@@ -528,6 +569,7 @@
       for (const input of exerciseInputs) {
         input.checked = false;
       }
+      loadInput.value = "";
       const name = saved.file.split(/[\\/]/).pop();
       const longName = saved.long_file.split(/[\\/]/).pop();
       statusEl.textContent = "Saved " + name + " and " + longName + ".";
@@ -547,7 +589,7 @@
         setRunning(true);
         pollTimer = setTimeout(poll, 500);
       } else if (status.has_result) {
-        const result = await request("/api/stop", { method: "POST" });
+        const result = await stopRequest();
         renderResult(result);
       }
     } catch (err) {

@@ -3,12 +3,13 @@
 Run ``webapp.py`` and open the printed address in a browser. The page has a
 single toggle button that starts and stops the sampler. While sampling, the
 page shows the elapsed time and sample count; after stopping it adds that
-run's up speeds as a new column in the Sets table. The full rep table, raw
-samples, and down-phase columns are opt-in with ``-r/--reps-too``,
-``-s/--samples``, and ``--down-data-too``. The New Block button writes the
-accumulated sets to a timestamped CSV file in ``log/``, named after the
-chosen exercise, plus a ``_long`` CSV with every raw sensor reading and its
-time; then it clears them. On Ctrl-C, accumulated data is saved as ``Unnamed``.
+run's latched load and up speeds as a new column in the Sets table. The full
+rep table, raw samples, and down-phase columns are opt-in with
+``-r/--reps-too``, ``-s/--samples``, and ``--down-data-too``. The New Block
+button writes the accumulated sets to a timestamped CSV file in ``log/``,
+named after the chosen exercise, plus a ``_long`` CSV with every raw sensor
+reading and its time; both include each set's load. Then it clears them. On
+Ctrl-C, accumulated data is saved as ``Unnamed``.
 
 The sampler itself is the background process provided by ``sampler.py``. The
 server keeps one sampler at a time in memory; it is not a multi-client or
@@ -25,6 +26,7 @@ import argparse
 import csv
 import dataclasses
 import logging
+import math
 import multiprocessing
 import signal
 import threading
@@ -49,6 +51,48 @@ EXERCISES = ("BSS", "Seated Press", "Pendlay", "St_Squat", "Bench press", "Deadl
 
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
+
+
+@dataclasses.dataclass
+class SetRecord:
+    """One completed set: its latched load and rep up speeds."""
+
+    load_kg: float | None
+    up_speeds: list[float]
+
+
+def parse_load(value) -> float | None:
+    """Parse a load in kilograms from JSON or form input.
+
+    A missing or blank value means no load was entered and returns ``None``.
+    A single comma is accepted as the decimal separator.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("load must be a number")
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).strip()
+        if not text:
+            return None
+        if "," in text and "." in text:
+            raise ValueError("load must be a number")
+        try:
+            number = float(text.replace(",", "."))
+        except ValueError:
+            raise ValueError("load must be a number") from None
+    if not math.isfinite(number):
+        raise ValueError("load must be a finite number")
+    if number < 0:
+        raise ValueError("load must not be negative")
+    return number
+
+
+def format_load(load_kg: float | None) -> str:
+    """Format a load for the block CSV files; blank when it is missing."""
+    return "" if load_kg is None else f"{load_kg:.2f}"
 
 
 class SamplerManager:
@@ -91,7 +135,8 @@ class SamplerManager:
         self._elapsed_s = 0.0
         self._running = False
         self._result: dict | None = None
-        self._sets: list[list[float]] = []
+        self._sets: list[SetRecord] = []
+        self._last_set_load_pending = False
         self._block_samples: list[tuple[int, float, float]] = []
 
     def start(self) -> dict:
@@ -121,6 +166,7 @@ class SamplerManager:
             self._samples = []
             self._error = None
             self._result = None
+            self._last_set_load_pending = False
             self._elapsed_s = 0.0
             self._sample_queue = sample_queue
             self._stop_event = stop_event
@@ -148,20 +194,32 @@ class SamplerManager:
                 self._drain_locked()
                 if self._process is not None and not self._process.is_alive():
                     # The worker stopped on its own, normally because the
-                    # sensor failed. Finalise so the results are available.
+                    # sensor failed. Finalise so the results are available;
+                    # the load is attached when the client's stop arrives.
                     logger.debug("sampler exited without a stop request")
-                    self._finalize_locked()
+                    self._finalize_locked(load_pending=True)
             return self._status_locked()
 
-    def stop(self) -> dict:
+    def stop(self, load_kg: float | None = None) -> dict:
         """Stop sampling if needed and return samples, reps, and any error.
 
-        Calling this when nothing is running is harmless and returns the last
-        result again.
+        `load_kg` is the value entered in the web UI when Stop was pressed; it
+        is latched with this set. Calling this when nothing is running is
+        harmless and returns the last result again.
         """
         with self._lock:
             if self._running or self._process is not None:
-                self._finalize_locked()
+                self._finalize_locked(load_kg)
+            elif (
+                self._result is not None
+                and self._last_set_load_pending
+                and self._sets
+            ):
+                # The worker stopped by itself and status() finalised the set
+                # before the client's stop request arrived with the load.
+                self._sets[-1].load_kg = load_kg
+                self._last_set_load_pending = False
+                self._result["sets"] = self._sets_copy()
             if self._result is not None:
                 return self._result
             return {
@@ -182,6 +240,7 @@ class SamplerManager:
             paths = self._write_block_locked("Unnamed")
             logger.info("saved interrupted data to %s and %s", *paths)
             self._sets = []
+            self._last_set_load_pending = False
             self._block_samples = []
             self._samples = []
             self._result = None
@@ -194,9 +253,9 @@ class SamplerManager:
 
         The files are named after the local time in ISO 8601 form and the
         chosen exercise, and placed in the block log directory. One holds the
-        up speeds per set/rep; the ``_long`` one holds every raw reading with
-        its time. Starting a new block discards the in-memory data, so the
-        next Start/Stop run begins a fresh block.
+        load and up speeds per set/rep; the ``_long`` one holds every raw
+        reading with its time and set load. Starting a new block discards the
+        in-memory data, so the next Start/Stop run begins a fresh block.
         """
         with self._lock:
             if exercise not in EXERCISES:
@@ -208,6 +267,7 @@ class SamplerManager:
 
             path, long_path = self._write_block_locked(exercise)
             self._sets = []
+            self._last_set_load_pending = False
             self._block_samples = []
             self._samples = []
             self._result = None
@@ -229,17 +289,22 @@ class SamplerManager:
 
         with path.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["set", "rep", "up_speed_m_s"])
-            for set_number, up_speeds in enumerate(self._sets, start=1):
-                for rep_number, speed in enumerate(up_speeds, start=1):
-                    writer.writerow([set_number, rep_number, f"{speed:.6f}"])
+            writer.writerow(["set", "load_kg", "rep", "up_speed_m_s"])
+            for set_number, record in enumerate(self._sets, start=1):
+                load = format_load(record.load_kg)
+                for rep_number, speed in enumerate(record.up_speeds, start=1):
+                    writer.writerow([set_number, load, rep_number, f"{speed:.6f}"])
 
         with long_path.open("w", encoding="utf-8", newline="") as handle:
             writer = csv.writer(handle)
-            writer.writerow(["set", "time_s", "distance_m"])
+            writer.writerow(["set", "load_kg", "time_s", "distance_m"])
             for set_number, t, distance in self._block_samples:
+                record = None
+                if 1 <= set_number <= len(self._sets):
+                    record = self._sets[set_number - 1]
+                load = format_load(record.load_kg) if record else ""
                 writer.writerow(
-                    [set_number, f"{t:.4f}", f"{distance:.6f}"]
+                    [set_number, load, f"{t:.4f}", f"{distance:.6f}"]
                 )
         return path, long_path
 
@@ -263,9 +328,15 @@ class SamplerManager:
             suffix += 1
         return path, long_path
 
-    def _sets_copy(self) -> list[list[float]]:
+    def _sets_copy(self) -> list[dict]:
         """Return the completed sets, safe to serialise outside the lock."""
-        return [list(up_speeds) for up_speeds in self._sets]
+        return [
+            {
+                "load_kg": record.load_kg,
+                "up_speeds": list(record.up_speeds),
+            }
+            for record in self._sets
+        ]
 
     def _status_locked(self) -> dict:
         if self._running and self._started_at is not None:
@@ -286,8 +357,18 @@ class SamplerManager:
         if error is not None:
             self._error = error
 
-    def _finalize_locked(self) -> None:
-        """Stop the worker, collect the rest, and analyse the samples."""
+    def _finalize_locked(
+        self,
+        load_kg: float | None = None,
+        *,
+        load_pending: bool = False,
+    ) -> None:
+        """Stop the worker, collect the rest, and analyse the samples.
+
+        `load_kg` is latched with the new set. When `load_pending` is true the
+        set was finalised before a stop request delivered its load, so a later
+        `stop` may fill it in.
+        """
         process = self._process
         if process is None:
             return
@@ -315,13 +396,19 @@ class SamplerManager:
             min_rep_duration_s=self._min_rep_duration_s,
         )
 
-        # Each Start/Stop cycle is one set; keep its up speeds and all of its
-        # raw readings for the two block reports.
+        # Each Start/Stop cycle is one set; keep its load, up speeds, and all
+        # of its raw readings for the two block reports.
         set_number = len(self._sets) + 1
         self._block_samples.extend(
             (set_number, t, distance) for t, distance in self._samples
         )
-        self._sets.append([rep.up_speed_m_s for rep in reps])
+        self._sets.append(
+            SetRecord(
+                load_kg=load_kg,
+                up_speeds=[rep.up_speed_m_s for rep in reps],
+            )
+        )
+        self._last_set_load_pending = load_pending
 
         self._result = {
             "samples": [[t, distance] for t, distance in self._samples],
@@ -469,7 +556,14 @@ def create_app(
 
     @app.post("/api/stop")
     def stop():
-        return jsonify(manager.stop())
+        payload = request.get_json(silent=True)
+        if not isinstance(payload, dict):
+            payload = {}
+        try:
+            load_kg = parse_load(payload.get("load"))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(manager.stop(load_kg))
 
     @app.get("/api/status")
     def status():
