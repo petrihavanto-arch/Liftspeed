@@ -82,6 +82,7 @@ class SamplerManager:
 
         self._lock = threading.Lock()
         self._process = None
+
         self._sample_queue = None
         self._stop_event = None
         self._samples: list[tuple[float, float]] = []
